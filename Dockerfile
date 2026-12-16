@@ -1,6 +1,11 @@
 FROM python:3.12-slim
 WORKDIR /app
 
+# O instalador do Playwright precisa da libatomic1, que não vem na imagem slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libatomic1 \
+ && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt .
 # Instala as dependências e o Chromium usado para entrar no Telecontrol
 RUN pip install --no-cache-dir -r requirements.txt \

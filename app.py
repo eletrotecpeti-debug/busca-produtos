@@ -60,7 +60,7 @@ SHOPEE_APP_ID = os.getenv("SHOPEE_APP_ID", "")
 SHOPEE_SECRET = os.getenv("SHOPEE_SECRET", "")
 SHOPEE_URL = os.getenv("SHOPEE_URL", "https://open-api.affiliate.shopee.com.br/graphql")
 
-SERPAPI_KEY = os.getenv("SERPAPI_KEY", "0d161aeb6f16889d23bd8a49489e7c36142bd6eebee47dcd7e0e033567c62069")
+SERPAPI_KEY = os.getenv("SERPAPI_KEY", "")  # nunca coloque a chave no código: use o .env ou as variáveis do Railway
 RESOLVER_LINK = os.getenv("RESOLVER_LINK", "1") != "0"  # 0 = economiza buscas, devolve link do Google
 TENTATIVAS = int(os.getenv("TENTATIVAS_LINK", "2"))  # quantos anúncios tentar por loja até achar o link direto
 
@@ -80,19 +80,40 @@ def normalizar(txt: str) -> str:
 PALAVRAS_VAZIAS = {"de", "da", "do", "das", "dos", "para", "pra", "com", "e", "o", "a", "em", "p"}
 
 
+UNIDADES = {"cm", "mm", "v", "w", "l", "uf", "mf", "a", "hz", "kg", "g", "ml", "pas", "p"}
+# Modelo do aparelho: letras + número, com ou sem hífen (SC-12, NVT-40, B02, AF-01, L-89)
+MODELO = re.compile(r"(?<![a-z0-9])([a-z]{1,5})-?(\d{1,4})(?![0-9])")  # sem espaço: "arno 40" não é modelo
+
+
 def termos(q: str) -> list[str]:
-    """Palavras que precisam aparecer no título. '40cm' e '40 cm' viram '40' + 'cm'."""
-    t = normalizar(re.sub(r"(\d)([a-zA-Z])", r"\1 \2", q))
-    return [p for p in t.split() if p not in PALAVRAS_VAZIAS and p not in {"cm", "mm"}]
+    """O que precisa aparecer no título:
+    - modelos (sc-12) como um código inteiro, guardados como '#sc#12';
+    - números exatos ('40cm' vira '40');
+    - palavras pelo começo (secador aceita secadora; 'sc' não casa com 'escova')."""
+    # mantém o hífen para reconhecer o modelo (normalizar() troca '-' por espaço)
+    n = re.sub(r"[^a-z0-9\- ]+", " ", unicodedata.normalize("NFKD", q).encode("ascii", "ignore").decode().lower())
+    exigidos = []
+    for letras, num in MODELO.findall(n):
+        if letras not in UNIDADES:
+            exigidos.append(f"#{letras}#{num}")
+    sem_modelos = MODELO.sub(lambda m: " " if m.group(1) not in UNIDADES else m.group(0), n)
+    t = normalizar(re.sub(r"(\d)([a-zA-Z])", r"\1 \2", sem_modelos))
+    exigidos += [p for p in t.split() if p not in PALAVRAS_VAZIAS and p not in UNIDADES]
+    return exigidos
 
 
 def casa(titulo: str, exigidos: list[str]) -> bool:
+    bruto = " " + normalizar(titulo) + " "
     tit = " " + normalizar(re.sub(r"(\d)([a-zA-Z])", r"\1 \2", titulo)) + " "
     for p in exigidos:
-        if p.isdigit():
+        if p.startswith("#"):
+            _, letras, num = p.split("#")
+            if not re.search(rf"(?<![a-z0-9]){letras}\s?{num}(?![0-9])", bruto):
+                return False
+        elif p.isdigit():
             if f" {p} " not in tit:  # número tem que ser exato (40 ≠ 140)
                 return False
-        elif p not in tit:
+        elif not re.search(rf"(?<![a-z0-9]){re.escape(p)}", tit):
             return False
     return True
 
@@ -459,8 +480,8 @@ async def api_link(q: str, loja: str = Query("", description="mercadolivre, shop
     if telecontrol_primeiro and not loja:
         tc = await consultar_telecontrol(q, "")
         if tc.get("encontrado"):
-            preco = f"{tc['preco']:.2f}".replace(".", ",")
-            return f"TELECONTROL | {tc['marca'].upper()} | {tc['referencia']} | {tc['descricao']} | R$ {preco}"
+            preco = f"R$ {tc['preco']:.2f}".replace(".", ",") if tc.get("preco") is not None else "preço a confirmar"
+            return f"TELECONTROL | {tc['marca'].upper()} | {tc['referencia']} | {tc['descricao']} | {preco}"
     lojas = [loja] if loja else ["mercadolivre", "shopee"]
     r = await executar(Pedido(q=q, marketplaces=lojas, excluir=[e.strip() for e in excluir.split(",") if e.strip()],
                               somente_novos=somente_novos, estrito=estrito))

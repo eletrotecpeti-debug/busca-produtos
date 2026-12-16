@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Busca Peças</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e7e4df,#171513);--panel:light-dark(#fff,#221f1c);--ink:light-dark(#141210,#f1eee9);--mut:light-dark(#5d5852,#a9a39b);--line:light-dark(#d4cfc8,#3a3632);--acc:#c8371e}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Schibsted Grotesk",system-ui,sans-serif}
+main{max-width:980px;margin:0 auto;padding:32px 16px 60px}
+h1{font-size:clamp(32px,6vw,48px);line-height:1.05;margin:0 0 6px}
+.sub{color:var(--mut);margin:0 0 24px}
+form{display:flex;gap:10px;flex-wrap:wrap}
+input[type=text]{flex:1 1 320px;font:inherit;font-size:17px;padding:14px 16px;border:2px solid var(--ink);border-radius:10px;background:var(--panel);color:var(--ink)}
+button{font:inherit;font-weight:700;padding:0 26px;min-height:52px;border:0;border-radius:10px;background:var(--acc);color:#fff;cursor:pointer}
+button:disabled{opacity:.6}
+.opts{display:flex;gap:18px;flex-wrap:wrap;margin:12px 0 0;color:var(--mut);font-size:15px}
+.opts label{display:flex;gap:6px;align-items:center;min-height:32px}
+.opts select{font:inherit;font-size:15px;padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink)}
+.tc{border:2px solid #2f3a8f}
+.tc .tag{background:#2f3a8f}
+.nota{color:var(--mut);font-size:14px;margin:18px 0 0}
+table.op{width:100%;border-collapse:collapse;font-size:14px}table.op td{border-top:1px solid var(--line);padding:6px 4px}
+.ex{margin-top:10px;font-size:14px;color:var(--mut)}
+.ex a{color:var(--ink);margin-right:12px}
+#res{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:16px;margin-top:28px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;display:flex;flex-direction:column;gap:10px}
+.card.win{border:2px solid var(--acc)}
+.mk{font-weight:700;display:flex;justify-content:space-between;gap:8px}
+.tag{background:var(--acc);color:#fff;font-size:12px;padding:2px 8px;border-radius:99px}
+.card img{width:100%;aspect-ratio:4/3;object-fit:contain;background:#fff;border-radius:8px}
+.preco{font-size:34px;font-weight:700;line-height:1}
+.tit{margin:0}
+.meta{color:var(--mut);font-size:14px}
+.card a.btn{display:block;text-align:center;background:var(--ink);color:var(--bg);text-decoration:none;font-weight:700;padding:12px;border-radius:10px;margin-top:auto}
+.err{color:var(--mut)}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;overflow-x:auto;font-size:13px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+<h1>Busca Peças</h1>
+<p class="sub">Digite a peça, a marca e o modelo do aparelho. Primeiro procura no Telecontrol; se não tiver, mostra o anúncio mais barato no Mercado Livre e na Shopee.</p>
+
+<form id="f">
+  <input type="text" id="q" placeholder="ex.: motor secador mondial sc-12" required autofocus>
+  <button id="go">Buscar</button>
+</form>
+<div class="opts">
+  <label>Marca <select id="marca"><option value="">pelo texto da busca</option><option>mondial</option><option>ventisol</option><option>gama</option><option>ibbl</option><option>itatiaia</option><option>esmaltec</option></select></label>
+</div>
+<div class="ex">Exemplos:
+  <a href="#" data-q="motor secador mondial sc-12">motor secador mondial sc-12</a>
+  <a href="#" data-q="helice ventilador mondial nvt-40">hélice ventilador mondial nvt-40</a>
+  <a href="#" data-q="capacitor 5uf ventisol">capacitor 5uf ventisol</a>
+  <a href="#" data-q="helice ventilador arno 40cm">hélice ventilador arno 40cm</a>
+</div>
+
+<div id="res"></div>
+</main>
+<script>
+{
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const brl=v=>v.toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
+const nomes={mercadolivre:'Mercado Livre',shopee:'Shopee'};
+
+function card(k,r,win){
+  if(!r.ok) return `<div class="card"><div class="mk">${nomes[k]}</div><p class="err">${esc(r.erro)}</p></div>`;
+  if(!r.encontrado) return `<div class="card"><div class="mk">${nomes[k]}</div><p class="err">${esc(r.aviso)}</p></div>`;
+  const meta=[r.vendedor&&'Loja: '+r.vendedor,r.condicao,r.frete_gratis&&'frete grátis',r.frete,r.vendidos&&r.vendidos+' vendidos'].filter(Boolean).map(esc).join(' · ');
+  return `<div class="card${win?' win':''}">
+    <div class="mk">${nomes[k]}${win?'<span class="tag">mais barato</span>':''}</div>
+    ${r.imagem?`<img src="${esc(r.imagem)}" alt="">`:''}
+    <div class="preco">${brl(r.preco)}</div>
+    <p class="tit">${esc(r.titulo)}</p>
+    <div class="meta">${meta}<br>${r.compativeis} de ${r.analisados} anúncios analisados batem com a busca</div>
+    <a class="btn" href="${esc(r.link)}" target="_blank" rel="noopener">${r.link_direto===false?'Ver no Google Shopping':'Abrir anúncio'}</a>
+  </div>`;
+}
+
+function cardTc(d){
+  const outras=(d.outras_opcoes||[]).map(o=>`<tr><td>${esc(o.referencia)}</td><td>${esc(o.descricao)}</td><td>${brl(o.preco)}</td></tr>`).join('');
+  return `<div class="card tc"><div class="mk">Telecontrol · ${esc((d.marca||'').toUpperCase())}<span class="tag">preço de posto</span></div>
+    <div class="preco">${brl(d.preco)}</div>
+    <p class="tit"><b>${esc(d.referencia)}</b> — ${esc(d.descricao)}</p>
+    <div class="meta">${esc(d.produto||'')}</div>
+    ${outras?`<details><summary>Outras peças que batem com a busca</summary><table class="op">${outras}</table></details>`:''}
+  </div>`;
+}
+
+async function chamar(url){
+  let r=await fetch(url,{headers:{'X-API-Key':localStorage.getItem('apiKey')||''}});
+  if(r.status===401){const k=prompt('Chave de acesso (API_KEY):');if(k){localStorage.setItem('apiKey',k);r=await fetch(url,{headers:{'X-API-Key':k}})}}
+  return r;
+}
+
+async function buscar(e){
+  e&&e.preventDefault();
+  const q=$('#q').value.trim(); if(!q) return;
+  $('#go').disabled=true; $('#res').innerHTML='<p class="sub">Buscando no Telecontrol…</p>';
+  try{
+    const r=await chamar('/api/peca?'+new URLSearchParams({q,marca:$('#marca').value,detalhes:true}));
+    const d=await r.json();
+    if(!r.ok&&r.status!==404) throw new Error(d.detail||r.status);
+    if(d.fonte==='telecontrol'){ $('#res').innerHTML=cardTc(d); }
+    else{
+      const nota=d.telecontrol?`<p class="nota" style="grid-column:1/-1">Telecontrol: ${esc(d.telecontrol)}${d.catalogo&&d.catalogo.length?' ('+d.catalogo.map(esc).join('; ')+')':''}</p>`:'';
+      const cards=Object.entries(d.resultados||{}).map(([k,v])=>card(k,v,k===d.fonte)).join('');
+      $('#res').innerHTML=nota+(cards||`<p class="err">${esc(d.mensagem||'Nada encontrado.')}</p>`);
+    }
+  }catch(err){$('#res').innerHTML=`<p class="err">Erro: ${esc(err.message)}</p>`}
+  $('#go').disabled=false;
+}
+$('#f').addEventListener('submit',buscar);
+document.querySelectorAll('[data-q]').forEach(a=>a.addEventListener('click',e=>{e.preventDefault();$('#q').value=a.dataset.q;buscar()}));
+}
+</script>
+</body>
+</html>

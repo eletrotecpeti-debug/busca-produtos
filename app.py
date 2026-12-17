@@ -502,6 +502,104 @@ async def api_peca_post(p: PedidoPeca, x_api_key: Optional[str] = Header(None)):
     return await api_peca(q=p.texto, marca=p.marca, detalhes=p.detalhes, x_api_key=x_api_key)
 
 
+# ======================================================== GARANTIA (Telecontrol)
+# Fluxo: o OS Control chama /preparar -> mostra a prévia ao atendente -> (ajustar) -> /confirmar grava no Telecontrol.
+# Essas rotas exigem API_KEY configurada: elas abrem OS na fábrica.
+
+class Revenda(BaseModel):
+    nome: str = ""
+    cnpj: str = ""
+    fone: str = ""
+    email: str = ""
+
+
+class ProdutoGarantia(BaseModel):
+    referencia: str = ""     # código do produto NA FÁBRICA (ex.: ASS0178)
+    modelo: str = ""         # modelo comercial (ex.: EOLIC TRAVEL)
+    descricao: str = ""
+    voltagem: str = ""       # "127" ou "220"
+    serie: str = ""
+    qtde: int = 1
+    defeito: str = ""        # texto; só é escolhido se combinar com a lista da fábrica
+
+
+class PedidoGarantia(BaseModel):
+    marca: str               # como no OS Control: "GAMA ITALY", "MONDIAL"...
+    os_fabricante: str
+    data_abertura: str       # dd/mm/aaaa
+    nota_fiscal: str = ""
+    data_nf: str = ""        # dd/mm/aaaa
+    revenda: Revenda = Revenda()
+    obs: str = ""
+    produto: ProdutoGarantia = ProdutoGarantia()
+    nf_base64: str = ""      # foto/PDF da NF em base64 (preferível)
+    nf_nome: str = ""
+    nf_url: str = ""         # ou um endereço público da foto
+
+
+class AjusteGarantia(BaseModel):
+    produto_ref: str = ""
+    defeito_valor: str = ""
+
+
+GARANTIA_KEY = os.getenv("GARANTIA_KEY", "")  # chave só da garantia (as buscas de preço continuam sem chave)
+
+
+def checar_chave_garantia(chave: Optional[str]) -> None:
+    if not GARANTIA_KEY:
+        raise HTTPException(403, "Configure GARANTIA_KEY no servidor para usar a garantia (ela abre OS na fábrica).")
+    if chave != GARANTIA_KEY:
+        raise HTTPException(401, "X-API-Key inválida ou ausente.")
+    if not telecontrol.configurado:
+        raise HTTPException(503, "Telecontrol não configurado.")
+
+
+@app.post("/api/garantia/preparar", summary="Preenche o Cadastro OS Revenda no Telecontrol e devolve a prévia (não grava)")
+async def garantia_preparar(p: PedidoGarantia, x_api_key: Optional[str] = Header(None)):
+    checar_chave_garantia(x_api_key)
+    try:
+        return await telecontrol.preparar_garantia(p.model_dump())
+    except RuntimeError as e:
+        raise HTTPException(422, str(e))
+
+
+@app.post("/api/garantia/{token}/ajustar", summary="Escolhe o produto e/ou o defeito na prévia")
+async def garantia_ajustar(token: str, a: AjusteGarantia, x_api_key: Optional[str] = Header(None)):
+    checar_chave_garantia(x_api_key)
+    try:
+        return await telecontrol.ajustar_garantia(token, a.produto_ref, a.defeito_valor)
+    except KeyError:
+        raise HTTPException(404, "Prévia não encontrada ou expirada. Prepare de novo.")
+
+
+@app.post("/api/garantia/{token}/confirmar", summary="O atendente confirmou: grava a OS no Telecontrol")
+async def garantia_confirmar(token: str, x_api_key: Optional[str] = Header(None)):
+    checar_chave_garantia(x_api_key)
+    try:
+        return await telecontrol.confirmar_garantia(token)
+    except KeyError:
+        raise HTTPException(404, "Prévia não encontrada ou expirada. Prepare de novo.")
+    except RuntimeError as e:
+        raise HTTPException(422, str(e))
+
+
+@app.post("/api/garantia/{token}/explodir", summary="Depois do Gravar: clica em Explodir no Telecontrol")
+async def garantia_explodir(token: str, x_api_key: Optional[str] = Header(None)):
+    checar_chave_garantia(x_api_key)
+    try:
+        return await telecontrol.explodir_garantia(token)
+    except KeyError:
+        raise HTTPException(404, "Prévia não encontrada, expirada ou ainda não gravada.")
+    except RuntimeError as e:
+        raise HTTPException(422, str(e))
+
+
+@app.post("/api/garantia/{token}/cancelar", summary="Descarta a prévia sem gravar")
+async def garantia_cancelar(token: str, x_api_key: Optional[str] = Header(None)):
+    checar_chave_garantia(x_api_key)
+    return {"cancelado": await telecontrol.cancelar_garantia(token)}
+
+
 @app.get("/api/link", response_class=PlainTextResponse,
          summary="Só o link do anúncio mais barato (texto puro)")
 async def api_link(q: str, loja: str = Query("", description="mercadolivre, shopee ou vazio (o mais barato dos dois)"),

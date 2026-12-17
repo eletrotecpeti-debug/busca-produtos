@@ -44,7 +44,7 @@ def _carregar_env(arquivo: Path) -> None:
 
 
 _carregar_env(Path(__file__).parent / ".env")
-from telecontrol import telecontrol  # noqa: E402  (depois do .env)
+from telecontrol import telecontrol, limpar_texto  # noqa: E402  (depois do .env)
 from pydantic import BaseModel
 
 # ---------------------------------------------------------------- config ----
@@ -123,11 +123,34 @@ def excluido(titulo: str, excluir: list[str]) -> bool:
     return any(normalizar(e) and normalizar(e) in tit for e in excluir)
 
 
-def filtrar(itens: list[dict], q: str, excluir: list[str], estrito: bool) -> list[dict]:
-    exigidos = termos(q)
+def niveis(q: str) -> list[list[str]]:
+    """Do mais exigente ao mais solto, para nomes longos do cadastro
+    ('MOTOR VF40 220V 3V 7525' raramente aparece inteiro num título):
+    todas as palavras -> modelos + 3 primeiras palavras + 1º número -> modelos + 2 palavras."""
+    t = termos(q)
+    modelos = [x for x in t if x.startswith("#")]
+    palavras = [x for x in t if not x.startswith("#") and not x.isdigit() and len(x) > 2]
+    numeros = [x for x in t if x.isdigit()]
+    tentativas = [t, modelos + palavras[:3] + numeros[:1], modelos + palavras[:2]]
+    # nomes com dois códigos (AS-I471 ... VF40): basta um deles + marca + peça
+    tentativas += [[m] + palavras[:2] for m in modelos]
+    out = []
+    for n in tentativas:
+        if n and n not in out:
+            out.append(n)
+    return out
+
+
+def filtrar(itens: list[dict], q: str, excluir: list[str], estrito: bool, relaxar: bool = False) -> list[dict]:
     validos = [i for i in itens if i["preco"] and i["preco"] > 0 and not excluido(i["titulo"], excluir)]
     if estrito:
-        validos = [i for i in validos if casa(i["titulo"], exigidos)]
+        for exigidos in (niveis(q) if relaxar else [termos(q)]):
+            achados = [i for i in validos if casa(i["titulo"], exigidos)]
+            if achados:
+                validos = achados
+                break
+        else:
+            validos = []
     return sorted(validos, key=lambda i: i["preco"])
 
 
@@ -322,6 +345,7 @@ class Pedido(BaseModel):
     excluir: list[str] = []
     somente_novos: bool = True
     estrito: bool = True
+    relaxar: bool = False
 
 
 def ml_ok() -> bool:
@@ -352,7 +376,7 @@ async def executar_serpapi(p: Pedido, q: str) -> dict:
             return {k: {"ok": False, "erro": str(e)} for k in p.marketplaces}
         async def por_marketplace(loja: str) -> dict:
             itens = por_loja.get(loja, [])
-            validos = filtrar(itens, q, p.excluir, p.estrito)
+            validos = filtrar(itens, q, p.excluir, p.estrito, p.relaxar)
             base = {"ok": True, "analisados": len(itens), "compativeis": len(validos)}
             if not validos:
                 return {**base, "encontrado": False,
@@ -447,7 +471,12 @@ async def api_peca(q: str, marca: str = Query("", description="opcional: mondial
     tc = await consultar_telecontrol(q, marca)
     if tc.get("encontrado"):
         return {"fonte": "telecontrol", **{k: v for k, v in tc.items() if k != "encontrado"}}
-    r = await executar(Pedido(q=q))
+    # Nome do cadastro ("MONDIAL 0947-77 - MOTOR ... [SC]"): sem códigos para os marketplaces,
+    # com a marca no texto, e filtro que afrouxa se o nome for longo demais.
+    q_mk = limpar_texto(q)
+    if marca and normalizar(marca) not in normalizar(q_mk):
+        q_mk = f"{marca} {q_mk}"
+    r = await executar(Pedido(q=q_mk, relaxar=True))
     links = _so_links(r)
     validos = sorted((r["resultados"][k]["preco"], k, v) for k, v in links.items() if v)
     extra = {"resultados": r["resultados"]} if detalhes else {}

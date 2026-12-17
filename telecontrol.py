@@ -569,7 +569,13 @@ class Telecontrol:
                     except Exception:
                         break
                 break
-        for fr in pg.frames:  # fecha a janela do uploader, que cobre o formulário
+        # fecha a janela do uploader, que cobre o formulário (Esc primeiro; depois o "×" da janela)
+        try:
+            await pg.keyboard.press("Escape")
+        except Exception:
+            pass
+        await pg.wait_for_timeout(400)
+        for fr in pg.frames:
             try:
                 await fr.evaluate(JS_GARANTIA_ANEXO_FECHAR)
             except Exception:
@@ -675,7 +681,11 @@ class Telecontrol:
             avisos = []
             pg.once("dialog", lambda d: (avisos.append(d.message), asyncio.ensure_future(d.accept())))
             async with pg.expect_navigation(wait_until="domcontentloaded", timeout=60000):
-                await gravar.click()
+                try:
+                    await gravar.click(timeout=5000)
+                except Exception:
+                    # alguma janela do portal (ex.: o uploader da NF) ficou por cima do botão
+                    await gravar.evaluate("el => el.click()")
             await pg.wait_for_timeout(1500)
             texto = await pg.evaluate("() => document.body.innerText.slice(0, 3000)")
             botoes = await pg.evaluate("""() => [...document.querySelectorAll('button,input[type=button],input[type=submit],img[alt],a')]
@@ -797,8 +807,9 @@ JS_GARANTIA_ANEXO_ENVIADO = r"""
 JS_GARANTIA_ANEXO_FECHAR = r"""
 () => {
   const visivel = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-  const c = [...document.querySelectorAll('.close, [aria-label=Close], [aria-label=Fechar], a, button, span')]
-    .filter(visivel).find(el => /^[×✕]$/.test(String(el.textContent || '').trim()) || el.matches('.close, [aria-label=Close], [aria-label=Fechar]'));
+  const c = [...document.querySelectorAll('.close, [aria-label=Close], [aria-label=Fechar], a, button, span, div, i')]
+    .filter(el => visivel(el) && !el.closest('table'))  // nunca o "x" de apagar um arquivo da lista
+    .find(el => /^[×✕]$/.test(String(el.textContent || '').trim()) || el.matches('.close, [aria-label=Close], [aria-label=Fechar]'));
   if (c) { c.click(); return true; }
   return false;
 }

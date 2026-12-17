@@ -45,7 +45,7 @@ def _carregar_env(arquivo: Path) -> None:
 
 _carregar_env(Path(__file__).parent / ".env")
 from telecontrol import telecontrol, limpar_texto  # noqa: E402  (depois do .env)
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 # ---------------------------------------------------------------- config ----
 BASE = Path(__file__).parent
@@ -523,14 +523,33 @@ async def api_peca_post(p: PedidoPeca, x_api_key: Optional[str] = Header(None)):
 # Fluxo: o OS Control chama /preparar -> mostra a prévia ao atendente -> (ajustar) -> /confirmar grava no Telecontrol.
 # Essas rotas exigem API_KEY configurada: elas abrem OS na fábrica.
 
-class Revenda(BaseModel):
+class Flexivel(BaseModel):
+    """O OS Control manda null quando falta um dado e números no lugar de texto (os_fabricante: 9990055)."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _limpar(cls, v):
+        if not isinstance(v, dict):
+            return v
+        campos = cls.model_fields
+        saida = {}
+        for k, x in v.items():
+            if x is None:
+                continue  # usa o padrão do campo
+            if k in campos and campos[k].annotation is str and isinstance(x, (int, float)):
+                x = str(int(x)) if isinstance(x, float) and x.is_integer() else str(x)
+            saida[k] = x
+        return saida
+
+
+class Revenda(Flexivel):
     nome: str = ""
     cnpj: str = ""
     fone: str = ""
     email: str = ""
 
 
-class ProdutoGarantia(BaseModel):
+class ProdutoGarantia(Flexivel):
     referencia: str = ""     # código do produto NA FÁBRICA (ex.: ASS0178)
     modelo: str = ""         # modelo comercial (ex.: EOLIC TRAVEL)
     descricao: str = ""
@@ -540,7 +559,7 @@ class ProdutoGarantia(BaseModel):
     defeito: str = ""        # texto; só é escolhido se combinar com a lista da fábrica
 
 
-class PedidoGarantia(BaseModel):
+class PedidoGarantia(Flexivel):
     marca: str               # como no OS Control: "GAMA ITALY", "MONDIAL"...
     os_fabricante: str
     data_abertura: str       # dd/mm/aaaa
@@ -554,7 +573,7 @@ class PedidoGarantia(BaseModel):
     nf_url: str = ""         # ou um endereço público da foto
 
 
-class AjusteGarantia(BaseModel):
+class AjusteGarantia(Flexivel):
     buscar_produto: str = ""  # pesquisa outra vez pelo nome (ex.: "MYSTERE")
     produto_ref: str = ""
     defeito_valor: str = ""

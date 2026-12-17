@@ -388,7 +388,7 @@ class Telecontrol:
                 "produto_busca": g.get("produto_busca"), "anexo": g.get("anexo"),
                 "pronto_para_confirmar": bool(estado["campos"].get("produto_referencia_0")
                                               and estado["campos"].get("produto_descricao_0")
-                                              and estado.get("defeito_escolhido")),
+                                              and (estado.get("defeito_escolhido") or not estado.get("tem_campo_defeito"))),
                 "imagem_jpeg_base64": await self._foto(pg)}
 
     async def preparar_garantia(self, dados: dict) -> dict:
@@ -415,6 +415,15 @@ class Telecontrol:
             if "os_revenda" not in pg.url:
                 await pg.close()
                 raise RuntimeError("Não consegui abrir o Cadastro OS Revenda no Telecontrol.")
+            try:
+                sem_permissao = "sem permiss" in _norm(await pg.inner_text("body", timeout=5000)).lower()
+            except Exception:
+                sem_permissao = False
+            if sem_permissao:
+                await pg.close()
+                raise RuntimeError(f"A conta do posto na {marca.upper()} não tem permissão no Cadastro de OS de Revenda "
+                                   "do Telecontrol (\"Sem permissão de acesso\"). Peça a liberação à fábrica.")
+            await self._responder_marca_do_produto(pg, dados.get("marca") or marca)
             token = secrets.token_urlsafe(16)
             g = {"token": token, "marca": marca, "pagina": pg, "dados": dados, "expira": _t.time() + 20 * 60}
             self._garantias[token] = g
@@ -517,13 +526,56 @@ class Telecontrol:
         # senão ela vinha vazia em algumas fábricas (ex.: IBBL)
         for _ in range(16):
             await pg.wait_for_timeout(500)
-            if await pg.evaluate(JS_GARANTIA_TEM_DEFEITOS):
+            if await pg.evaluate(JS_GARANTIA_TEM_DEFEITOS) is not False:
                 break
         # a lista da fábrica não tem "Selecione": o navegador marcaria o 1º defeito (ex.: BICO DERRETIDO) sozinho
         await pg.evaluate(JS_GARANTIA_DEFEITO_LIMPAR)
         defeito = (g["dados"].get("produto") or {}).get("defeito")
         if defeito:
             await pg.evaluate(JS_GARANTIA_DEFEITO, {"texto": _norm(defeito)})
+
+    async def _responder_marca_do_produto(self, pg, marca: str):
+        """Algumas fábricas (Grupo MK: Mondial, X-Zone, Aiwa) abrem a tela com uma janela
+        "Qual a marca do produto?" que bloqueia o formulário até ser respondida."""
+        for _ in range(6):
+            for fr in pg.frames:
+                try:
+                    r = await fr.evaluate(JS_GARANTIA_MARCA_MODAL, {"marca": _norm(marca or "").upper()})
+                except Exception:
+                    continue
+                if r:
+                    await pg.wait_for_timeout(1500)
+                    return r
+            await pg.wait_for_timeout(500)
+        return None
+
+    async def _enviar_anexo(self, pg, nome: str) -> str:
+        """O uploader do portal só põe o arquivo na fila: falta escolher o tipo do anexo e
+        clicar em Upload. Só diz "NF anexada" quando o arquivo aparece na lista de enviados."""
+        await pg.wait_for_timeout(800)
+        enviado = False
+        for fr in pg.frames:
+            try:
+                r = await fr.evaluate(JS_GARANTIA_ANEXO_ENVIAR)
+            except Exception:
+                continue
+            if r:
+                for _ in range(20):
+                    await pg.wait_for_timeout(500)
+                    try:
+                        if await fr.evaluate(JS_GARANTIA_ANEXO_ENVIADO, {"nome": nome}):
+                            enviado = True
+                            break
+                    except Exception:
+                        break
+                break
+        for fr in pg.frames:  # fecha a janela do uploader, que cobre o formulário
+            try:
+                await fr.evaluate(JS_GARANTIA_ANEXO_FECHAR)
+            except Exception:
+                pass
+        await pg.wait_for_timeout(500)
+        return "NF anexada" if enviado else "NF escolhida, mas o portal não confirmou o envio — confira o anexo no portal"
 
     async def _anexar_nf(self, pg, dados: dict) -> str:
         """Anexa a foto/PDF da NF. Nunca trava a prévia: cada passo tem tempo-limite e,
@@ -574,14 +626,12 @@ class Telecontrol:
                     entrada = await entrada_de_arquivo()
                     if entrada:
                         await entrada.set_input_files(arquivo, timeout=10000)
-                        await pg.wait_for_timeout(2500)
-                        return "NF anexada"
+                        return await self._enviar_anexo(pg, nome)
             # Sem o botão do plugin (ex.: Esmaltec) ou ele não abriu: usa o campo de arquivo da própria página.
             entrada = await entrada_de_arquivo()
             if entrada:
                 await entrada.set_input_files(arquivo, timeout=10000)
-                await pg.wait_for_timeout(2500)
-                return "NF anexada"
+                return await self._enviar_anexo(pg, nome)
             return "campo de anexo não encontrado — anexe a NF no portal"
         except Exception as e:
             return f"não consegui anexar a NF ({type(e).__name__}) — anexe no portal"
@@ -600,7 +650,9 @@ class Telecontrol:
                     produto_ref = g["produto_opcoes"][0]["ref"]
             if produto_ref:
                 await self._escolher_produto(g, produto_ref)
-                if g.get("anexo") != "NF anexada" and (g["dados"].get("nf_base64") or g["dados"].get("nf_url")):
+                # só tenta de novo se nada foi enviado antes (evita anexar a NF duas vezes)
+                if str(g.get("anexo", "")).startswith(("campo de anexo", "não consegui")) and (
+                        g["dados"].get("nf_base64") or g["dados"].get("nf_url")):
                     g["anexo"] = await self._anexar_nf(g["pagina"], g["dados"])
             if defeito_valor:
                 await g["pagina"].evaluate(JS_GARANTIA_DEFEITO, {"valor": defeito_valor})
@@ -712,10 +764,77 @@ JS_GARANTIA_DEFEITO = r"""
 }
 """
 
+JS_GARANTIA_ANEXO_ENVIAR = r"""
+() => {
+  const visivel = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  const txt = el => String(el.value || el.textContent || '').trim();
+  let mexeu = false;
+  for (const s of document.querySelectorAll('select')) {
+    if (!visivel(s) || !/tipo do anexo/i.test([...s.options].map(o => o.text).join(' '))) continue;
+    const ops = [...s.options].filter(o => o.value);
+    const op = ops.find(o => /nota\s*fiscal|\bnf\b/i.test(o.text)) || ops[0];
+    if (op) { s.value = op.value; s.dispatchEvent(new Event('change', { bubbles: true })); mexeu = true; }
+  }
+  const botoes = [...document.querySelectorAll('button, a, input[type=button], input[type=submit]')].filter(visivel);
+  const up = botoes.find(b => /^upload$/i.test(txt(b))) || botoes.find(b => /enviar todos/i.test(txt(b)));
+  if (up) { up.click(); return true; }
+  return mexeu;
+}
+"""
+
+JS_GARANTIA_ANEXO_ENVIADO = r"""
+({ nome }) => {
+  // a lista de enviados é a tabela com "Nome do arquivo" / "Data do Envio"
+  for (const t of document.querySelectorAll('table')) {
+    if (!/data do envio/i.test(t.textContent || '')) continue;
+    const linhas = [...t.querySelectorAll('tr')].filter(tr => !/nome do arquivo/i.test(tr.textContent || ''));
+    if (linhas.some(tr => (tr.textContent || '').includes(nome) || /\d{2}\/\d{2}\/\d{4}/.test(tr.textContent || ''))) return true;
+  }
+  return false;
+}
+"""
+
+JS_GARANTIA_ANEXO_FECHAR = r"""
+() => {
+  const visivel = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  const c = [...document.querySelectorAll('.close, [aria-label=Close], [aria-label=Fechar], a, button, span')]
+    .filter(visivel).find(el => /^[×✕]$/.test(String(el.textContent || '').trim()) || el.matches('.close, [aria-label=Close], [aria-label=Fechar]'));
+  if (c) { c.click(); return true; }
+  return false;
+}
+"""
+
+JS_GARANTIA_MARCA_MODAL = r"""
+({ marca }) => {
+  const n = x => String(x || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const visivel = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  const alvo = n(marca);
+  for (const s of document.querySelectorAll('select')) {
+    if (!visivel(s) || /defeito|qtde|linha/i.test(s.name || '')) continue;
+    const ops = [...s.options].filter(o => o.value);
+    // só a lista de marcas (ex.: MONDIAL / X-ZONE / AIWA), nunca outro select da tela
+    if (!ops.some(o => (alvo && n(o.text).includes(alvo)) || /MONDIAL|XZONE|AIWA/.test(n(o.text)))) continue;
+    let caixa = s.parentElement;
+    for (let i = 0; caixa && i < 5 && !/marca do produto/i.test(caixa.textContent || ''); i++) caixa = caixa.parentElement;
+    if (!caixa) continue;
+    const op = ops.find(o => alvo && (n(o.text).includes(alvo) || alvo.includes(n(o.text)))) || ops[0];
+    if (!op) return null;
+    s.value = op.value;
+    s.dispatchEvent(new Event('change', { bubbles: true }));
+    const botoes = [...caixa.querySelectorAll('button, input[type=button], input[type=submit], a')];
+    const ok = botoes.find(b => /^\s*ok\s*$/i.test(b.value || b.textContent || ''));
+    if (ok) ok.click();
+    return op.text.trim();
+  }
+  return null;
+}
+"""
+
 JS_GARANTIA_TEM_DEFEITOS = r"""
 () => {
   const s = document.getElementsByName('defeito_constatado_0')[0];
-  return !!s && [...s.options].some(o => o.value);
+  if (!s) return null;  // tela sem campo de defeito (ex.: Mondial): nada a esperar
+  return [...s.options].some(o => o.value);
 }
 """
 
@@ -739,7 +858,7 @@ JS_GARANTIA_LER = r"""
   const s = document.getElementsByName('defeito_constatado_0')[0];
   const defeitos = s ? [...s.options].filter(o => o.value).map(o => ({ valor: o.value, texto: o.text.trim() })) : [];
   const escolhido = s && s.value ? { valor: s.value, texto: s.selectedOptions[0].text.trim() } : null;
-  return { campos, defeito_opcoes: defeitos, defeito_escolhido: escolhido };
+  return { campos, defeito_opcoes: defeitos, defeito_escolhido: escolhido, tem_campo_defeito: !!s };
 }
 """
 

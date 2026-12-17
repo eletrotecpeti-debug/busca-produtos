@@ -457,6 +457,13 @@ class Telecontrol:
             for n in range(len(palavras), 0, -1):
                 tentativas.append(("descricao", " ".join(palavras[:n])))
         g.pop("produto_sugerido", None)
+        # o portal não acha "SC-12" (só "SC 12"): tenta também sem hífen
+        tentativas = [x for tp, tr in tentativas
+                      for x in ([(tp, tr)] + ([(tp, str(tr).replace("-", " "))] if tp == "descricao" and "-" in str(tr) else []))]
+        # códigos de modelo (SC-12, 3300, 220V) para filtrar quando a pesquisa cair numa palavra genérica
+        compacto = lambda s: re.sub(r"[^A-Z0-9]", "", _norm(s))
+        modelos = [compacto(w) for frase in ([texto] if texto else [p.get("modelo"), p.get("descricao")]) if frase
+                   for w in _norm(frase).split() if re.search(r"\d", w)]
         opcoes, vistos = [], set()
         for tipo, termo in tentativas:
             termo = str(termo).strip()
@@ -470,6 +477,12 @@ class Telecontrol:
             if p.get("voltagem") and len(opcoes) > 1:
                 v = [o for o in opcoes if p["voltagem"] in (o["volt"] + o["desc"])]
                 opcoes = v or opcoes
+            if modelos and len(opcoes) > 1:
+                com_modelo = [o for o in opcoes if all(m in compacto(o["desc"] + o["volt"]) for m in modelos)]
+                if not com_modelo:  # ex.: voltagem não bate; exige só os códigos com letra e número
+                    fortes = [m for m in modelos if re.search(r"[A-Z]", m) and not re.fullmatch(r"\d+V", m)]
+                    com_modelo = [o for o in opcoes if fortes and all(m in compacto(o["desc"]) for m in fortes)]
+                opcoes = com_modelo or opcoes
             if texto and len(opcoes) > 1:
                 # a pesquisa do portal só aceita um trecho; aqui filtramos por todas as palavras digitadas
                 palavras = [w for w in _norm(texto).split() if w not in vazias and len(w) > 1]

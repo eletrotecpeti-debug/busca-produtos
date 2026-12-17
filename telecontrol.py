@@ -580,6 +580,18 @@ class Telecontrol:
                 await fr.evaluate(JS_GARANTIA_ANEXO_FECHAR)
             except Exception:
                 pass
+        # o uploader abre como um quadro (iframe) por cima do formulário: esconde o quadro
+        # (e o fundo escuro) na página de fora — só visual, o arquivo já foi enviado ao portal
+        for fr in pg.frames:
+            if fr is pg.main_frame:
+                continue
+            try:
+                if not await fr.evaluate("() => /Clique ou Arraste um arquivo|Nome do arquivo/i.test(document.body ? document.body.innerText : '')"):
+                    continue
+                el = await fr.frame_element()
+                await el.evaluate(JS_GARANTIA_ANEXO_ESCONDER_QUADRO)
+            except Exception:
+                pass
         await pg.wait_for_timeout(500)
         return "NF anexada" if enviado else "NF escolhida, mas o portal não confirmou o envio — confira o anexo no portal"
 
@@ -838,6 +850,23 @@ JS_GARANTIA_ANEXO_FECHAR = r"""
       el.style.display = 'none';
   }
   return 'escondido';
+}
+"""
+
+JS_GARANTIA_ANEXO_ESCONDER_QUADRO = r"""
+(quadro) => {
+  // sobe do iframe até o bloco flutuante mais externo (fixed/absolute) e esconde; depois os fundos de tela cheia
+  let alvo = quadro;
+  for (let e = quadro.parentElement; e && e !== document.body; e = e.parentElement)
+    if (['fixed', 'absolute'].includes(getComputedStyle(e).position) && !e.querySelector('input[name^=produto], input[name=nota_fiscal]')) alvo = e;
+  alvo.style.display = 'none';
+  for (const el of document.body.querySelectorAll('div')) {
+    const st = getComputedStyle(el), r = el.getBoundingClientRect();
+    if (st.position === 'fixed' && st.display !== 'none' && r.width >= innerWidth * 0.9 && r.height >= innerHeight * 0.9
+        && !el.querySelector('input[name^=produto], input[name=nota_fiscal]'))
+      el.style.display = 'none';
+  }
+  return true;
 }
 """
 

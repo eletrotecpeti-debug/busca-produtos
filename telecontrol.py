@@ -371,10 +371,253 @@ class Telecontrol:
                     o["preco"] = None
         return res
 
+    # ======================================================= GARANTIA (OS Revenda)
+    # Preenche o "Cadastro OS Revenda" numa aba guardada no servidor e devolve uma prévia.
+    # Só grava no Telecontrol quando o OS Control chamar confirmar() (o atendente clicou em Confirmar).
+
+    async def _foto(self, pg) -> str:
+        import base64
+        return base64.b64encode(await pg.screenshot(full_page=True, type="jpeg", quality=60)).decode()
+
+    async def _estado_garantia(self, g: dict) -> dict:
+        pg = g["pagina"]
+        estado = await pg.evaluate(JS_GARANTIA_LER)
+        return {"token": g["token"], "marca": g["marca"], "os_fabricante": g["dados"].get("os_fabricante"),
+                "expira_em": g["expira"], **estado,
+                "produto_opcoes": g.get("produto_opcoes", []), "anexo": g.get("anexo"),
+                "pronto_para_confirmar": bool(estado["campos"].get("produto_referencia_0")
+                                              and estado["campos"].get("produto_descricao_0")
+                                              and estado.get("defeito_escolhido")),
+                "imagem_jpeg_base64": await self._foto(pg)}
+
+    async def preparar_garantia(self, dados: dict) -> dict:
+        import secrets
+        import time as _t
+        marca = normalizar_marca(dados.get("marca"))
+        if marca not in FABRICAS:
+            raise RuntimeError(f"Marca '{dados.get('marca')}' não está entre as fábricas do Telecontrol.")
+        self._garantias = getattr(self, "_garantias", {})
+        # limpa prévias velhas (20 min)
+        for tk, g in list(self._garantias.items()):
+            if g["expira"] < _t.time():
+                await g["pagina"].close()
+                self._garantias.pop(tk, None)
+
+        async with self._lock:
+            await self._abrir()
+            if not ESTADO.exists():
+                await self._logar()
+            await self._entrar_fabrica(marca)
+            origem = re.match(r"https?://[^/]+", self._page.url).group(0)
+            pg = await self._ctx.new_page()
+            await pg.goto(f"{origem}/assist/os_revenda.php", wait_until="domcontentloaded")
+            if "os_revenda" not in pg.url:
+                await pg.close()
+                raise RuntimeError("Não consegui abrir o Cadastro OS Revenda no Telecontrol.")
+            token = secrets.token_urlsafe(16)
+            g = {"token": token, "marca": marca, "pagina": pg, "dados": dados, "expira": _t.time() + 20 * 60}
+            self._garantias[token] = g
+
+            p = dados.get("produto") or {}
+            r = dados.get("revenda") or {}
+            await pg.evaluate(JS_GARANTIA_PREENCHER, {
+                "sua_os": dados.get("os_fabricante"), "data_abertura": dados.get("data_abertura"),
+                "nota_fiscal": dados.get("nota_fiscal"), "data_nf": dados.get("data_nf"),
+                "revenda_nome": r.get("nome"), "revenda_cnpj": r.get("cnpj"), "revenda_fone": r.get("fone"),
+                "revenda_email": r.get("email"), "obs": dados.get("obs"),
+                "produto_serie_0": p.get("serie"), "aux_nota_fiscal_0": dados.get("nota_fiscal"),
+                "aux_qtde_0": p.get("qtde") or 1})
+
+            # Produto: mesma pesquisa da lupa do portal; escolhe só se houver um único candidato
+            opcoes = []
+            for tipo, termo in (("referencia", p.get("referencia")), ("descricao", p.get("modelo")),
+                                ("descricao", p.get("descricao"))):
+                if termo and len(str(termo).strip()) > 2:
+                    opcoes = await pg.evaluate(JS_GARANTIA_PRODUTOS, {"tipo": tipo, "valor": str(termo).strip(),
+                                                                       "fab": FABRICAS[marca][0]})
+                    if p.get("referencia"):
+                        exato = [o for o in opcoes if _norm(o["ref"]) == _norm(p["referencia"])]
+                        opcoes = exato or opcoes
+                    if p.get("voltagem") and len(opcoes) > 1:
+                        v = [o for o in opcoes if p["voltagem"] in (o["volt"] + o["desc"])]
+                        opcoes = v or opcoes
+                    if opcoes:
+                        break
+            g["produto_opcoes"] = opcoes[:30]
+            if len(opcoes) == 1:
+                await self._escolher_produto(g, opcoes[0]["ref"])
+
+            # Nota fiscal
+            g["anexo"] = await self._anexar_nf(pg, dados)
+            return await self._estado_garantia(g)
+
+    async def _escolher_produto(self, g: dict, ref: str):
+        pg = g["pagina"]
+        op = next((o for o in g.get("produto_opcoes", []) if o["ref"] == ref), None)
+        if not op:
+            raise RuntimeError("Produto não está entre as opções da pesquisa.")
+        await pg.evaluate("a => window.retorna_produto(...a)", op["args"])
+        await pg.wait_for_timeout(1500)  # a lista de defeitos chega depois
+        defeito = (g["dados"].get("produto") or {}).get("defeito")
+        if defeito:
+            await pg.evaluate(JS_GARANTIA_DEFEITO, {"texto": _norm(defeito)})
+
+    async def _anexar_nf(self, pg, dados: dict) -> str:
+        import base64
+        conteudo, nome = None, dados.get("nf_nome") or f"nota-fiscal-{dados.get('os_fabricante', 'os')}.jpg"
+        if dados.get("nf_base64"):
+            conteudo = base64.b64decode(dados["nf_base64"].split(",")[-1])
+        elif dados.get("nf_url"):
+            import httpx
+            async with httpx.AsyncClient(timeout=30) as cli:
+                resp = await cli.get(dados["nf_url"])
+                if resp.status_code == 200:
+                    conteudo = resp.content
+        if not conteudo:
+            return "sem foto da NF"
+        botao = pg.locator(".btn-call-fileuploader").first
+        if not await botao.count():
+            return "botão de anexo não encontrado"
+        await botao.click()
+        for _ in range(20):
+            await pg.wait_for_timeout(300)
+            for fr in pg.frames:
+                entrada = fr.locator("input[type=file]")
+                if await entrada.count():
+                    tipo = "application/pdf" if conteudo[:4] == b"%PDF" else "image/jpeg"
+                    await entrada.first.set_input_files({"name": nome, "mimeType": tipo, "buffer": conteudo})
+                    await pg.wait_for_timeout(2500)
+                    return "NF anexada"
+        return "campo de anexo não encontrado"
+
+    async def ajustar_garantia(self, token: str, produto_ref: str = "", defeito_valor: str = "") -> dict:
+        g = getattr(self, "_garantias", {}).get(token)
+        if not g:
+            raise KeyError(token)
+        async with self._lock:
+            if produto_ref:
+                await self._escolher_produto(g, produto_ref)
+            if defeito_valor:
+                await g["pagina"].evaluate(JS_GARANTIA_DEFEITO, {"valor": defeito_valor})
+            return await self._estado_garantia(g)
+
+    async def confirmar_garantia(self, token: str) -> dict:
+        """O atendente confirmou no OS Control: clica em Gravar no Telecontrol."""
+        g = getattr(self, "_garantias", {}).get(token)
+        if not g:
+            raise KeyError(token)
+        async with self._lock:
+            # a sessão do portal é uma só: garante que ela está na fábrica desta garantia antes de gravar
+            self._marca_atual = None
+            await self._entrar_fabrica(g["marca"])
+            pg = g["pagina"]
+            antes = pg.url
+            gravar = pg.locator("img[alt*='Gravar' i], button:has-text('Gravar'), input[value*='Gravar' i]").first
+            if not await gravar.count():
+                raise RuntimeError("Botão Gravar não encontrado.")
+            avisos = []
+            pg.once("dialog", lambda d: (avisos.append(d.message), asyncio.ensure_future(d.accept())))
+            async with pg.expect_navigation(wait_until="domcontentloaded", timeout=60000):
+                await gravar.click()
+            await pg.wait_for_timeout(1500)
+            texto = await pg.evaluate("() => document.body.innerText.slice(0, 3000)")
+            botoes = await pg.evaluate("""() => [...document.querySelectorAll('button,input[type=button],input[type=submit],img[alt],a')]
+                .map(b => (b.innerText || b.value || b.alt || '').trim()).filter(t => /explodir|confirmar|finalizar/i.test(t)).slice(0, 5)""")
+            resultado = {"token": token, "gravado": True, "endereco_antes": antes.split("?")[0],
+                         "endereco_depois": pg.url.split("?")[0], "avisos_do_portal": avisos,
+                         "texto_da_pagina": texto, "proximo_passo": botoes,
+                         "imagem_jpeg_base64": await self._foto(pg)}
+            g["confirmado"] = True
+            return resultado
+
+    async def explodir_garantia(self, token: str) -> dict:
+        """Depois do Gravar, o portal pede 'Explodir' para validar a OS de revenda."""
+        g = getattr(self, "_garantias", {}).get(token)
+        if not g or not g.get("confirmado"):
+            raise KeyError(token)
+        async with self._lock:
+            self._marca_atual = None
+            await self._entrar_fabrica(g["marca"])
+            pg = g["pagina"]
+            alvo = pg.locator("button:has-text('Explodir'), input[value*='Explodir' i], img[alt*='Explodir' i], a:has-text('Explodir')").first
+            if not await alvo.count():
+                raise RuntimeError("Botão Explodir não encontrado na página do Telecontrol.")
+            avisos = []
+            pg.once("dialog", lambda d: (avisos.append(d.message), asyncio.ensure_future(d.accept())))
+            try:
+                async with pg.expect_navigation(wait_until="domcontentloaded", timeout=60000):
+                    await alvo.click()
+            except Exception:
+                await pg.wait_for_timeout(3000)  # alguns portais explodem sem trocar de página
+            texto = await pg.evaluate("() => document.body.innerText.slice(0, 3000)")
+            return {"token": token, "explodido": True, "avisos_do_portal": avisos, "texto_da_pagina": texto,
+                    "imagem_jpeg_base64": await self._foto(pg)}
+
+    async def cancelar_garantia(self, token: str) -> bool:
+        g = getattr(self, "_garantias", {}).pop(token, None)
+        if g:
+            await g["pagina"].close()
+        return bool(g)
+
     async def fechar(self):
         if self._browser:
             await self._browser.close()
             await self._pw.stop()
 
+
+# --- scripts que rodam dentro da página de OS Revenda do Telecontrol ---------------------------
+JS_GARANTIA_PREENCHER = r"""
+(valores) => {
+  for (const [nome, v] of Object.entries(valores)) {
+    const el = document.getElementsByName(nome)[0];
+    if (!el || v === undefined || v === null || v === '') continue;
+    el.value = String(v);
+    for (const t of ['input', 'keyup', 'change', 'blur']) el.dispatchEvent(new Event(t, { bubbles: true }));
+  }
+}
+"""
+
+JS_GARANTIA_PRODUTOS = r"""
+async ({ tipo, valor, fab }) => {
+  const q = new URLSearchParams({ [tipo]: valor, posicao: '0', marca: '', login_fab_posto: String(fab || '') });
+  const h = await (await fetch('pesquisa_produto_nv.php?' + q)).text();
+  const d = new DOMParser().parseFromString(h, 'text/html');
+  return [...d.querySelectorAll('[onclick], a[href^="javascript"]')].map(el => {
+    const js = el.getAttribute('onclick') || el.getAttribute('href') || '';
+    const m = js.match(/retorna_produto\(([^)]*)\)/);
+    if (!m) return null;
+    const args = m[1].split(',').map(a => a.trim().replace(/^['"]|['"]$/g, ''));
+    return { ref: args[1], desc: args[2], volt: args[4] || '', args };
+  }).filter(Boolean);
+}
+"""
+
+JS_GARANTIA_DEFEITO = r"""
+({ texto, valor }) => {
+  const s = document.getElementsByName('defeito_constatado_0')[0];
+  if (!s) return false;
+  const n = x => String(x || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/\s+/g, ' ').trim();
+  const op = valor ? [...s.options].find(o => o.value === valor)
+                   : [...s.options].find(o => o.value && (n(o.text).includes(texto) || texto.includes(n(o.text))));
+  if (!op) return false;
+  s.value = op.value;
+  s.dispatchEvent(new Event('change', { bubbles: true }));
+  return true;
+}
+"""
+
+JS_GARANTIA_LER = r"""
+() => {
+  const nomes = ['sua_os','data_abertura','nota_fiscal','data_nf','revenda_nome','revenda_cnpj','revenda_fone',
+                 'revenda_email','obs','produto_serie_0','produto_referencia_0','produto_descricao_0','voltagem_0',
+                 'aux_nota_fiscal_0','aux_qtde_0'];
+  const campos = {};
+  for (const n of nomes) { const el = document.getElementsByName(n)[0]; if (el) campos[n] = el.value; }
+  const s = document.getElementsByName('defeito_constatado_0')[0];
+  const defeitos = s ? [...s.options].filter(o => o.value).map(o => ({ valor: o.value, texto: o.text.trim() })) : [];
+  const escolhido = s && s.value ? { valor: s.value, texto: s.selectedOptions[0].text.trim() } : null;
+  return { campos, defeito_opcoes: defeitos, defeito_escolhido: escolhido };
+}
+"""
 
 telecontrol = Telecontrol()

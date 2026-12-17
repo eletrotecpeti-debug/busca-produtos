@@ -806,12 +806,38 @@ JS_GARANTIA_ANEXO_ENVIADO = r"""
 
 JS_GARANTIA_ANEXO_FECHAR = r"""
 () => {
+  // 1) botões de fechar conhecidos; 2) um "×" pequeno fora da lista de arquivos;
+  // 3) se a janela do uploader continuar na tela, esconde ela e o fundo escuro
+  //    (só visual: o arquivo já foi enviado ao portal e o formulário fica intacto).
   const visivel = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-  const c = [...document.querySelectorAll('.close, [aria-label=Close], [aria-label=Fechar], a, button, span, div, i')]
-    .filter(el => visivel(el) && !el.closest('table'))  // nunca o "x" de apagar um arquivo da lista
-    .find(el => /^[×✕]$/.test(String(el.textContent || '').trim()) || el.matches('.close, [aria-label=Close], [aria-label=Fechar]'));
-  if (c) { c.click(); return true; }
-  return false;
+  // a janela = o bloco flutuante (fixed/absolute) mais externo em volta do texto "Clique ou Arraste"
+  const caixa = () => {
+    const alvos = [...document.querySelectorAll('div, section')].filter(el => visivel(el) && /Clique ou Arraste um arquivo/i.test(el.textContent || ''));
+    let f = null;
+    for (let e = alvos[alvos.length - 1]; e && e !== document.body; e = e.parentElement)
+      if (['fixed', 'absolute'].includes(getComputedStyle(e).position)) f = e;
+    return f;
+  };
+  const seletores = '[data-dismiss=modal], [data-bs-dismiss=modal], .close, .btn-close, .modal-close, '
+    + '.fancybox-close, .fancybox-close-small, .featherlight-close, .ui-dialog-titlebar-close, .mfp-close, .swal2-close';
+  for (const el of [...document.querySelectorAll(seletores)].filter(visivel)) {
+    if (el.closest('table')) continue;
+    el.click(); if (!caixa()) return 'fechado';
+  }
+  for (const el of [...document.querySelectorAll('a, button, span, div, i')].filter(visivel)) {
+    if (el.closest('table') || el.children.length || el.offsetWidth > 60) continue;
+    if (/^[×✕✖xX]$/.test(String(el.textContent || '').trim())) { el.click(); if (!caixa()) return 'fechado'; }
+  }
+  const c = caixa();
+  if (!c) return 'fechado';
+  if (c.querySelector('input[name^=produto], input[name=nota_fiscal]')) return 'não escondi (o formulário está junto)';
+  c.style.display = 'none';
+  for (const el of [...document.body.querySelectorAll('div')].filter(visivel)) {
+    const st = getComputedStyle(el), r = el.getBoundingClientRect();
+    if (st.position === 'fixed' && r.width >= innerWidth * 0.9 && r.height >= innerHeight * 0.9 && !el.querySelector('form, input[name^=produto]'))
+      el.style.display = 'none';
+  }
+  return 'escondido';
 }
 """
 

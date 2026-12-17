@@ -47,6 +47,11 @@ FABRICAS = {
     "makita":     (42,  "tela_propria"),
     "mq":         (186, "desconhecida"),
 }
+# Fábricas cuja tabela usa um valor simbólico igual para todas as peças (conferido em 16/12/2026:
+# Ventisol TAB-FATURAMENTO = R$ 1,99 em 100% das peças com preço). A peça existe e pode ser pedida,
+# mas esse valor não é o preço real.
+PRECO_SIMBOLICO = {"ventisol": 1.99}
+
 APELIDOS = {"gama italy": "gama", "agratto": "ventisol", "grupo multilaser": "multilaser",
             "mq professional": "mq", "aiwa": "mondial", "xzone": "mondial", "x-zone": "mondial"}
 
@@ -162,6 +167,52 @@ def _casa(desc: str, a: dict) -> bool:
     return True
 
 
+def normalizar_marca(marca: Optional[str]) -> Optional[str]:
+    """Aceita a marca como o OS Control manda ('GAMA ITALY', 'MQ PROFESSIONAL', 'Ventisol'...)."""
+    if not marca:
+        return None
+    n = _norm(marca).lower()
+    if n in FABRICAS:
+        return n
+    if n in APELIDOS:
+        return APELIDOS[n]
+    for m in FABRICAS:                     # 'gama italy' -> 'gama', 'mq professional' -> 'mq'
+        if n.split()[0] == m:
+            return m
+    return n  # marca fora do Telecontrol (ex.: 'arno'): continua valendo para o motivo
+
+
+# Códigos de peça que aparecem nos nomes do cadastro do OS Control
+# Mondial 0947-77 / C0064-21 · Gama MPABR0000002993 · Ventisol SC5105 / NE405 · numéricos (IBBL, Itatiaia, Cadence)
+_REF = [
+    re.compile(r"(?<![A-Z0-9])C?(\d{4}-\d{2,3})(?![0-9])"),
+    re.compile(r"(?<![A-Z0-9])(MPABR\d{10})(?![0-9])"),
+    re.compile(r"(?<![A-Z0-9])((?:SC|NE)\d{3,6})(?![0-9])"),
+    re.compile(r"(?<![A-Z0-9\-])(\d{6,11})(?![0-9\-])"),
+]
+
+
+def extrair_referencias(q: str) -> list[str]:
+    t = unicodedata.normalize("NFKD", q or "").encode("ascii", "ignore").decode().upper()
+    refs = []
+    for rx in _REF:
+        for m in rx.findall(t):
+            if m not in refs:
+                refs.append(m)
+    return refs
+
+
+def limpar_texto(q: str) -> str:
+    """Tira do nome do cadastro o que atrapalha a busca por texto: códigos, 'CJT', '[SC]', ' - '."""
+    t = unicodedata.normalize("NFKD", q or "").encode("ascii", "ignore").decode()
+    t = re.sub(r"\[[^\]]*\]?", " ", t)
+    for rx in _REF:
+        t = rx.sub(" ", t.upper())
+    t = re.sub(r"\b(CJT|CONJ|COMPL|ORIGINAL|BRA)\b", " ", t)
+    t = re.sub(r"(?<![A-Z0-9])-(?![A-Z0-9])", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 class Telecontrol:
     def __init__(self):
         self._lock = asyncio.Lock()
@@ -218,7 +269,9 @@ class Telecontrol:
 
     async def buscar(self, q: str, marca: Optional[str] = None) -> dict:
         """Procura a peça na fábrica certa. Devolve as opções com preço, da mais barata para a mais cara."""
-        marca = marca or detectar_marca(q)
+        marca = normalizar_marca(marca) or detectar_marca(q)
+        refs = extrair_referencias(q)
+        q = limpar_texto(q)
         if not marca:
             return {"encontrado": False, "motivo": "Marca não informada ou não atendida no Telecontrol."}
         if marca not in FABRICAS:
@@ -229,7 +282,7 @@ class Telecontrol:
                     "motivo": "Tabela de preços bloqueada para o posto." if situacao == "bloqueada"
                     else "Fábrica com tela de preços própria (ainda não integrada)."}
         a = analisar(q, marca)
-        if not a["peca"] and not a["modelos"]:
+        if not a["peca"] and not a["modelos"] and not refs:
             return {"encontrado": False, "marca": marca, "motivo": "Informe qual peça procurar."}
 
         async with self._lock:
@@ -240,8 +293,21 @@ class Telecontrol:
             precificadas: dict[str, dict] = {}
             no_catalogo = []
 
+            # 0) Pelo código da peça (como vem do cadastro: "0947-77 - MOTOR ..."): consulta direta.
+            for ref in refs[:3]:
+                r = await self._js("precos", {"referencia_peca": ref})
+                if r["bloqueada"]:
+                    return {"encontrado": False, "marca": marca, "motivo": "Tabela de preços bloqueada."}
+                for it in r["itens"]:
+                    if _norm(it["ref"]) == _norm(ref):
+                        precificadas.setdefault(it["ref"], it)
+                        break
+                if not r["itens"]:
+                    no_catalogo.append({"ref": ref, "desc": "(código consultado; sem preço na tabela)"})
+            if precificadas:
+                a = {**a, "modelos": [], "peca": []}   # achou pelo código: não filtra mais por nome
             # 1) Pelo modelo do aparelho: lista todas as peças do produto e filtra pelo nome da peça.
-            for modelo in a["modelos"][:2]:
+            for modelo in (a["modelos"][:2] if not precificadas else []):
                 produtos = await self._js("produtos", {"texto": modelo})
                 for prod in produtos[:3]:
                     r = await self._js("precos", {"referencia_produto": prod["ref"]})
@@ -293,7 +359,17 @@ class Telecontrol:
                 opcoes.sort(key=lambda x: x["preco"])
         else:
             opcoes.sort(key=lambda x: x["preco"])
-        return {"encontrado": True, "marca": marca, **opcoes[0], "outras_opcoes": opcoes[1:6]}
+        res = {"encontrado": True, "marca": marca, **opcoes[0], "outras_opcoes": opcoes[1:6]}
+        simb = PRECO_SIMBOLICO.get(marca)
+        if simb is not None and abs(res["preco"] - simb) < 0.001:
+            res["preco_tabela"] = res["preco"]
+            res["preco"] = None
+            res["aviso"] = (f"A tabela da {marca.title()} no Telecontrol usa R$ {simb:.2f} para todas as peças "
+                            "(valor simbólico). A peça existe; confirme o preço real ao fazer o pedido.").replace(".", ",", 1)
+            for o in res["outras_opcoes"]:
+                if abs(o["preco"] - simb) < 0.001:
+                    o["preco"] = None
+        return res
 
     async def fechar(self):
         if self._browser:

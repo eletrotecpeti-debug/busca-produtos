@@ -607,6 +607,8 @@ async def garantia_ajustar(token: str, a: AjusteGarantia, x_api_key: Optional[st
         return await telecontrol.ajustar_garantia(token, a.produto_ref, a.defeito_valor, a.buscar_produto)
     except KeyError:
         raise HTTPException(404, "Prévia não encontrada ou expirada. Prepare de novo.")
+    except RuntimeError as e:
+        raise HTTPException(422, str(e))
 
 
 @app.post("/api/garantia/{token}/confirmar", summary="O atendente confirmou: grava a OS no Telecontrol")

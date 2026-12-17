@@ -509,8 +509,16 @@ class Telecontrol:
         op = next((o for o in g.get("produto_opcoes", []) if o["ref"] == ref), None)
         if not op:
             raise RuntimeError("Produto não está entre as opções da pesquisa.")
-        await pg.evaluate("a => window.retorna_produto(...a)", op["args"])
-        await pg.wait_for_timeout(1500)  # a lista de defeitos chega depois
+        try:
+            await pg.evaluate("a => window.retorna_produto(...a)", op["args"])
+        except Exception as e:
+            raise RuntimeError(f"O portal não aceitou o produto {ref} ({str(e).splitlines()[0][:160]}).")
+        # a lista de defeitos chega depois (por ajax): espera até ~8 s em vez de 1,5 s fixo,
+        # senão ela vinha vazia em algumas fábricas (ex.: IBBL)
+        for _ in range(16):
+            await pg.wait_for_timeout(500)
+            if await pg.evaluate(JS_GARANTIA_TEM_DEFEITOS):
+                break
         # a lista da fábrica não tem "Selecione": o navegador marcaria o 1º defeito (ex.: BICO DERRETIDO) sozinho
         await pg.evaluate(JS_GARANTIA_DEFEITO_LIMPAR)
         defeito = (g["dados"].get("produto") or {}).get("defeito")
@@ -518,6 +526,8 @@ class Telecontrol:
             await pg.evaluate(JS_GARANTIA_DEFEITO, {"texto": _norm(defeito)})
 
     async def _anexar_nf(self, pg, dados: dict) -> str:
+        """Anexa a foto/PDF da NF. Nunca trava a prévia: cada passo tem tempo-limite e,
+        se não der, devolve o motivo (o atendente anexa à mão no portal)."""
         import base64
         conteudo, nome = None, dados.get("nf_nome") or f"nota-fiscal-{dados.get('os_fabricante', 'os')}.jpg"
         if dados.get("nf_base64"):
@@ -530,20 +540,51 @@ class Telecontrol:
                     conteudo = resp.content
         if not conteudo:
             return "sem foto da NF"
-        botao = pg.locator(".btn-call-fileuploader").first
-        if not await botao.count():
-            return "botão de anexo não encontrado"
-        await botao.click()
-        for _ in range(20):
-            await pg.wait_for_timeout(300)
+        if conteudo[:4] == b"%PDF":
+            tipo = "application/pdf"
+        elif conteudo[:8] == b"\x89PNG\r\n\x1a\n":
+            tipo = "image/png"
+        elif conteudo[:4] == b"RIFF" and conteudo[8:12] == b"WEBP":
+            tipo = "image/webp"
+        else:
+            tipo = "image/jpeg"
+        arquivo = {"name": nome, "mimeType": tipo, "buffer": conteudo}
+
+        async def entrada_de_arquivo():
             for fr in pg.frames:
-                entrada = fr.locator("input[type=file]")
-                if await entrada.count():
-                    tipo = "application/pdf" if conteudo[:4] == b"%PDF" else "image/jpeg"
-                    await entrada.first.set_input_files({"name": nome, "mimeType": tipo, "buffer": conteudo})
-                    await pg.wait_for_timeout(2500)
-                    return "NF anexada"
-        return "campo de anexo não encontrado"
+                try:
+                    entrada = fr.locator("input[type=file]")
+                    if await entrada.count():
+                        return entrada.first
+                except Exception:
+                    continue
+            return None
+
+        try:
+            botao = pg.locator(".btn-call-fileuploader").first
+            # Antes o click() esperava até 30 s por um botão escondido (ex.: Mondial) e a
+            # prévia inteira caía por tempo esgotado no proxy do OS Control.
+            if await botao.count() and await botao.is_visible():
+                try:
+                    await botao.click(timeout=5000)
+                except Exception:
+                    pass
+                for _ in range(20):
+                    await pg.wait_for_timeout(300)
+                    entrada = await entrada_de_arquivo()
+                    if entrada:
+                        await entrada.set_input_files(arquivo, timeout=10000)
+                        await pg.wait_for_timeout(2500)
+                        return "NF anexada"
+            # Sem o botão do plugin (ex.: Esmaltec) ou ele não abriu: usa o campo de arquivo da própria página.
+            entrada = await entrada_de_arquivo()
+            if entrada:
+                await entrada.set_input_files(arquivo, timeout=10000)
+                await pg.wait_for_timeout(2500)
+                return "NF anexada"
+            return "campo de anexo não encontrado — anexe a NF no portal"
+        except Exception as e:
+            return f"não consegui anexar a NF ({type(e).__name__}) — anexe no portal"
 
     async def ajustar_garantia(self, token: str, produto_ref: str = "", defeito_valor: str = "",
                                buscar_produto: str = "") -> dict:
@@ -559,6 +600,8 @@ class Telecontrol:
                     produto_ref = g["produto_opcoes"][0]["ref"]
             if produto_ref:
                 await self._escolher_produto(g, produto_ref)
+                if g.get("anexo") != "NF anexada" and (g["dados"].get("nf_base64") or g["dados"].get("nf_url")):
+                    g["anexo"] = await self._anexar_nf(g["pagina"], g["dados"])
             if defeito_valor:
                 await g["pagina"].evaluate(JS_GARANTIA_DEFEITO, {"valor": defeito_valor})
             return await self._estado_garantia(g)
@@ -666,6 +709,13 @@ JS_GARANTIA_DEFEITO = r"""
   s.value = op.value;
   s.dispatchEvent(new Event('change', { bubbles: true }));
   return true;
+}
+"""
+
+JS_GARANTIA_TEM_DEFEITOS = r"""
+() => {
+  const s = document.getElementsByName('defeito_constatado_0')[0];
+  return !!s && [...s.options].some(o => o.value);
 }
 """
 

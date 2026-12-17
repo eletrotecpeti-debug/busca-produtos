@@ -154,7 +154,24 @@ def filtrar(itens: list[dict], q: str, excluir: list[str], estrito: bool, relaxa
                 break
         else:
             validos = []
+    validos = sem_acessorio(validos, q)
     return sorted(validos, key=lambda i: i["preco"])
+
+
+def sem_acessorio(itens: list[dict], q: str) -> list[dict]:
+    """'MOTOR MALLORY TS40' não deve virar 'Capa do motor ... TS40': se a peça pedida só aparece
+    depois de 'do/da/de/para' e há anúncios da própria peça, ficam só esses."""
+    pal = [x for x in termos(q) if not x.startswith("#") and not x.isdigit() and len(x) > 2][:2]
+    if not pal or not itens:
+        return itens
+
+    def acessorio(titulo: str) -> bool:
+        tit = normalizar(titulo)
+        return any(not tit.startswith(w) and re.search(rf"\b(do|da|de|dos|das|para|p)\s+{re.escape(w)}", tit)
+                   for w in pal)
+
+    proprios = [i for i in itens if not acessorio(i["titulo"])]
+    return proprios or itens
 
 
 def escolher(itens: list[dict], q: str, excluir: list[str], estrito: bool) -> tuple[Optional[dict], int]:

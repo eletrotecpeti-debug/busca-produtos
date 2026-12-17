@@ -522,6 +522,16 @@ class Telecontrol:
             await pg.evaluate("a => window.retorna_produto(...a)", op["args"])
         except Exception as e:
             raise RuntimeError(f"O portal não aceitou o produto {ref} ({str(e).splitlines()[0][:160]}).")
+        # confere se o portal preencheu mesmo o produto (antes, uma escolha que não pegava passava calada)
+        preenchido = ""
+        for _ in range(6):
+            preenchido = await pg.evaluate(
+                "() => (document.querySelector('[name=produto_referencia_0]') || {}).value || ''")
+            if preenchido:
+                break
+            await pg.wait_for_timeout(300)
+        if not preenchido:
+            raise RuntimeError(f"O portal não preencheu o produto {ref}. Escolha outro da lista ou pesquise pelo código.")
         # a lista de defeitos chega depois (por ajax): espera até ~8 s em vez de 1,5 s fixo,
         # senão ela vinha vazia em algumas fábricas (ex.: IBBL)
         for _ in range(16):
@@ -762,8 +772,21 @@ async ({ tipo, valor, fab }) => {
   const h = await (await fetch('pesquisa_produto_nv.php?' + q)).text();
   // lista: <tr onclick="...retorna_produto(...)">; resultado único: o portal devolve só o script retorna_produto(...)
   const vistos = new Set(), saida = [];
-  for (const m of h.matchAll(/retorna_produto\(([^)]*)\)/g)) {
-    const args = (m[1].match(/'[^']*'|"[^"]*"|[^,\s]+/g) || []).map(a => a.replace(/^['"]|['"]$/g, ''));
+  // lê os argumentos respeitando aspas: nomes como "(LANCAMENTO) CAFETEIRA ..." têm parênteses dentro
+  const chamadas = [];
+  for (let i = h.indexOf('retorna_produto('); i >= 0; i = h.indexOf('retorna_produto(', i + 1)) {
+    let j = i + 'retorna_produto('.length, aspas = null, dentro = '';
+    for (; j < h.length; j++) {
+      const c = h[j];
+      if (aspas) { if (c === '\\') { dentro += c + h[++j]; continue; } if (c === aspas) aspas = null; }
+      else if (c === "'" || c === '"') aspas = c;
+      else if (c === ')') break;
+      dentro += c;
+    }
+    chamadas.push(dentro);
+  }
+  for (const m of chamadas.map(x => [null, x])) {
+    const args = (m[1].match(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|[^,\s]+/g) || []).map(a => a.replace(/^['"]|['"]$/g, '').replace(/\\(.)/g, '$1'));
     if (args.length < 3 || !args[1] || vistos.has(args[1])) continue;
     vistos.add(args[1]);
     saida.push({ ref: args[1], desc: args[2], volt: args[4] || '', args });

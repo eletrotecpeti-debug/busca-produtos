@@ -538,6 +538,7 @@ class PedidoGarantia(BaseModel):
 
 
 class AjusteGarantia(BaseModel):
+    buscar_produto: str = ""  # pesquisa outra vez pelo nome (ex.: "MYSTERE")
     produto_ref: str = ""
     defeito_valor: str = ""
 
@@ -567,7 +568,7 @@ async def garantia_preparar(p: PedidoGarantia, x_api_key: Optional[str] = Header
 async def garantia_ajustar(token: str, a: AjusteGarantia, x_api_key: Optional[str] = Header(None)):
     checar_chave_garantia(x_api_key)
     try:
-        return await telecontrol.ajustar_garantia(token, a.produto_ref, a.defeito_valor)
+        return await telecontrol.ajustar_garantia(token, a.produto_ref, a.defeito_valor, a.buscar_produto)
     except KeyError:
         raise HTTPException(404, "Prévia não encontrada ou expirada. Prepare de novo.")
 

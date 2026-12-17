@@ -384,7 +384,8 @@ class Telecontrol:
         estado = await pg.evaluate(JS_GARANTIA_LER)
         return {"token": g["token"], "marca": g["marca"], "os_fabricante": g["dados"].get("os_fabricante"),
                 "expira_em": g["expira"], **estado,
-                "produto_opcoes": g.get("produto_opcoes", []), "anexo": g.get("anexo"),
+                "produto_opcoes": g.get("produto_opcoes", []), "produto_total": g.get("produto_total", 0),
+                "produto_busca": g.get("produto_busca"), "anexo": g.get("anexo"),
                 "pronto_para_confirmar": bool(estado["campos"].get("produto_referencia_0")
                                               and estado["campos"].get("produto_descricao_0")
                                               and estado.get("defeito_escolhido")),
@@ -429,27 +430,50 @@ class Telecontrol:
                 "aux_qtde_0": p.get("qtde") or 1})
 
             # Produto: mesma pesquisa da lupa do portal; escolhe só se houver um único candidato
-            opcoes = []
-            for tipo, termo in (("referencia", p.get("referencia")), ("descricao", p.get("modelo")),
-                                ("descricao", p.get("descricao"))):
-                if termo and len(str(termo).strip()) > 2:
-                    opcoes = await pg.evaluate(JS_GARANTIA_PRODUTOS, {"tipo": tipo, "valor": str(termo).strip(),
-                                                                       "fab": FABRICAS[marca][0]})
-                    if p.get("referencia"):
-                        exato = [o for o in opcoes if _norm(o["ref"]) == _norm(p["referencia"])]
-                        opcoes = exato or opcoes
-                    if p.get("voltagem") and len(opcoes) > 1:
-                        v = [o for o in opcoes if p["voltagem"] in (o["volt"] + o["desc"])]
-                        opcoes = v or opcoes
-                    if opcoes:
-                        break
-            g["produto_opcoes"] = opcoes[:30]
-            if len(opcoes) == 1:
-                await self._escolher_produto(g, opcoes[0]["ref"])
+            await self._buscar_produtos(g, p)
+            if len(g["produto_opcoes"]) == 1:
+                await self._escolher_produto(g, g["produto_opcoes"][0]["ref"])
 
             # Nota fiscal
             g["anexo"] = await self._anexar_nf(pg, dados)
             return await self._estado_garantia(g)
+
+    async def _buscar_produtos(self, g: dict, p: dict, texto: str = ""):
+        """Tenta a referência, depois o modelo/descrição, tirando a marca e palavras vazias até achar algo."""
+        pg, marca = g["pagina"], g["marca"]
+        vazias = {"DE", "DA", "DO", "DAS", "DOS", "E", "PARA", "COM", "CABELO"} | {
+            w.upper() for w in [marca] + [a for a, m in APELIDOS.items() if m == marca] for w in w.split()}
+        vazias |= set(_norm(g["dados"].get("marca") or "").upper().split())
+        tentativas = []
+        if texto:
+            tentativas.append(("descricao", texto))
+        elif p.get("referencia"):
+            tentativas.append(("referencia", p["referencia"]))
+        for frase in ([] if texto else [p.get("modelo"), p.get("descricao")]):
+            if not frase:
+                continue
+            tentativas.append(("descricao", frase))
+            palavras = [w for w in _norm(frase).upper().split() if w not in vazias and len(w) > 1]
+            for n in range(len(palavras), 0, -1):
+                tentativas.append(("descricao", " ".join(palavras[:n])))
+        opcoes, vistos = [], set()
+        for tipo, termo in tentativas:
+            termo = str(termo).strip()
+            if len(termo) < 3 or (tipo, termo) in vistos:
+                continue
+            vistos.add((tipo, termo))
+            opcoes = await pg.evaluate(JS_GARANTIA_PRODUTOS, {"tipo": tipo, "valor": termo, "fab": FABRICAS[marca][0]})
+            if p.get("referencia"):
+                exato = [o for o in opcoes if _norm(o["ref"]) == _norm(p["referencia"])]
+                opcoes = exato or opcoes
+            if p.get("voltagem") and len(opcoes) > 1:
+                v = [o for o in opcoes if p["voltagem"] in (o["volt"] + o["desc"])]
+                opcoes = v or opcoes
+            if opcoes:
+                g["produto_busca"] = termo
+                break
+        g["produto_total"] = len(opcoes)
+        g["produto_opcoes"] = opcoes[:60]
 
     async def _escolher_produto(self, g: dict, ref: str):
         pg = g["pagina"]
@@ -490,11 +514,16 @@ class Telecontrol:
                     return "NF anexada"
         return "campo de anexo não encontrado"
 
-    async def ajustar_garantia(self, token: str, produto_ref: str = "", defeito_valor: str = "") -> dict:
+    async def ajustar_garantia(self, token: str, produto_ref: str = "", defeito_valor: str = "",
+                               buscar_produto: str = "") -> dict:
         g = getattr(self, "_garantias", {}).get(token)
         if not g:
             raise KeyError(token)
         async with self._lock:
+            if buscar_produto:
+                await self._buscar_produtos(g, {}, buscar_produto)
+                if len(g["produto_opcoes"]) == 1 and not produto_ref:
+                    produto_ref = g["produto_opcoes"][0]["ref"]
             if produto_ref:
                 await self._escolher_produto(g, produto_ref)
             if defeito_valor:

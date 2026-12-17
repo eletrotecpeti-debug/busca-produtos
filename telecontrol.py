@@ -498,6 +498,8 @@ class Telecontrol:
             raise RuntimeError("Produto não está entre as opções da pesquisa.")
         await pg.evaluate("a => window.retorna_produto(...a)", op["args"])
         await pg.wait_for_timeout(1500)  # a lista de defeitos chega depois
+        # a lista da fábrica não tem "Selecione": o navegador marcaria o 1º defeito (ex.: BICO DERRETIDO) sozinho
+        await pg.evaluate(JS_GARANTIA_DEFEITO_LIMPAR)
         defeito = (g["dados"].get("produto") or {}).get("defeito")
         if defeito:
             await pg.evaluate(JS_GARANTIA_DEFEITO, {"texto": _norm(defeito)})
@@ -650,6 +652,16 @@ JS_GARANTIA_DEFEITO = r"""
   if (!op) return false;
   s.value = op.value;
   s.dispatchEvent(new Event('change', { bubbles: true }));
+  return true;
+}
+"""
+
+JS_GARANTIA_DEFEITO_LIMPAR = r"""
+() => {
+  const s = document.getElementsByName('defeito_constatado_0')[0];
+  if (!s) return false;
+  if (![...s.options].some(o => o.value === '')) s.insertBefore(new Option('-- escolha o defeito --', ''), s.firstChild);
+  s.value = '';
   return true;
 }
 """

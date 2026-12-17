@@ -456,6 +456,7 @@ class Telecontrol:
             palavras = [w for w in _norm(frase).upper().split() if w not in vazias and len(w) > 1]
             for n in range(len(palavras), 0, -1):
                 tentativas.append(("descricao", " ".join(palavras[:n])))
+        g.pop("produto_sugerido", None)
         opcoes, vistos = [], set()
         for tipo, termo in tentativas:
             termo = str(termo).strip()
@@ -474,9 +475,19 @@ class Telecontrol:
                 palavras = [w for w in _norm(texto).split() if w not in vazias and len(w) > 1]
                 todas = [o for o in opcoes if all(w in _norm(o["desc"] + " " + o["volt"] + " " + o["ref"]) for w in palavras)]
                 opcoes = todas or opcoes
+                if len(opcoes) > 1:
+                    # entre "MYSTERE 3300 220V" e "MYSTERE 3300 ION 220V", fica o que não tem palavra a mais
+                    extra = lambda o: len(set(_norm(o["desc"]).split()) - set(palavras))
+                    menor = min(extra(o) for o in opcoes)
+                    melhores = [o for o in opcoes if extra(o) == menor]
+                    if len(melhores) == 1:
+                        opcoes = melhores + [o for o in opcoes if o is not melhores[0]]
+                        g["produto_sugerido"] = melhores[0]["ref"]
             if opcoes:
                 g["produto_busca"] = termo
                 break
+        if not opcoes:
+            g["produto_busca"] = None
         g["produto_total"] = len(opcoes)
         g["produto_opcoes"] = opcoes[:60]
 
@@ -527,7 +538,9 @@ class Telecontrol:
         async with self._lock:
             if buscar_produto:
                 await self._buscar_produtos(g, {}, buscar_produto)
-                if len(g["produto_opcoes"]) == 1 and not produto_ref:
+                if not produto_ref and len(g["produto_opcoes"]) == 1:
+                    produto_ref = g["produto_opcoes"][0]["ref"]
+                elif not produto_ref and g.pop("produto_sugerido", None):
                     produto_ref = g["produto_opcoes"][0]["ref"]
             if produto_ref:
                 await self._escolher_produto(g, produto_ref)
@@ -615,14 +628,15 @@ JS_GARANTIA_PRODUTOS = r"""
 async ({ tipo, valor, fab }) => {
   const q = new URLSearchParams({ [tipo]: valor, posicao: '0', marca: '', login_fab_posto: String(fab || '') });
   const h = await (await fetch('pesquisa_produto_nv.php?' + q)).text();
-  const d = new DOMParser().parseFromString(h, 'text/html');
-  return [...d.querySelectorAll('[onclick], a[href^="javascript"]')].map(el => {
-    const js = el.getAttribute('onclick') || el.getAttribute('href') || '';
-    const m = js.match(/retorna_produto\(([^)]*)\)/);
-    if (!m) return null;
-    const args = m[1].split(',').map(a => a.trim().replace(/^['"]|['"]$/g, ''));
-    return { ref: args[1], desc: args[2], volt: args[4] || '', args };
-  }).filter(Boolean);
+  // lista: <tr onclick="...retorna_produto(...)">; resultado único: o portal devolve só o script retorna_produto(...)
+  const vistos = new Set(), saida = [];
+  for (const m of h.matchAll(/retorna_produto\(([^)]*)\)/g)) {
+    const args = (m[1].match(/'[^']*'|"[^"]*"|[^,\s]+/g) || []).map(a => a.replace(/^['"]|['"]$/g, ''));
+    if (args.length < 3 || !args[1] || vistos.has(args[1])) continue;
+    vistos.add(args[1]);
+    saida.push({ ref: args[1], desc: args[2], volt: args[4] || '', args });
+  }
+  return saida;
 }
 """
 

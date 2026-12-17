@@ -446,10 +446,10 @@ class Telecontrol:
         vazias |= set(_norm(g["dados"].get("marca") or "").upper().split())
         tentativas = []
         if texto:
-            tentativas.append(("descricao", texto))
+            tentativas.append(("referencia", texto))  # o atendente pode digitar o código (ASS0306)
         elif p.get("referencia"):
             tentativas.append(("referencia", p["referencia"]))
-        for frase in ([] if texto else [p.get("modelo"), p.get("descricao")]):
+        for frase in ([texto] if texto else [p.get("modelo"), p.get("descricao")]):
             if not frase:
                 continue
             tentativas.append(("descricao", frase))
@@ -469,6 +469,11 @@ class Telecontrol:
             if p.get("voltagem") and len(opcoes) > 1:
                 v = [o for o in opcoes if p["voltagem"] in (o["volt"] + o["desc"])]
                 opcoes = v or opcoes
+            if texto and len(opcoes) > 1:
+                # a pesquisa do portal só aceita um trecho; aqui filtramos por todas as palavras digitadas
+                palavras = [w for w in _norm(texto).split() if w not in vazias and len(w) > 1]
+                todas = [o for o in opcoes if all(w in _norm(o["desc"] + " " + o["volt"] + " " + o["ref"]) for w in palavras)]
+                opcoes = todas or opcoes
             if opcoes:
                 g["produto_busca"] = termo
                 break

@@ -134,6 +134,9 @@ def niveis(q: str) -> list[list[str]]:
     tentativas = [t, modelos + palavras[:3] + numeros[:1], modelos + palavras[:2]]
     # nomes com dois códigos (AS-I471 ... VF40): basta um deles + marca + peça
     tentativas += [[m] + palavras[:2] for m in modelos]
+    # último recurso: sem código de modelo (ex.: "MOD2" quase nunca está no título do anúncio)
+    if len(palavras) >= 3:
+        tentativas.append(palavras[:3])
     out = []
     for n in tentativas:
         if n and n not in out:
